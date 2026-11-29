@@ -1,0 +1,900 @@
+"""The files host's first install (`files-host/first.py`; #1139): a host whose running release
+has no update helper, taken to a release by that release's own helper, with no request. Offline,
+through `test_adminserver_files_update`'s `FilesHost` and `FakeHost` (its module doc says what
+they stand for), on a host of v0.2.19's layout, as that release's README installs and updates
+it: `REVISION`, `src`, `venv` and `workshop/files`, no `workshop/adminserver`; its unit; and
+`.old`, the release before, which its own hand update left."""
+
+import argparse
+import dataclasses
+import fcntl
+import importlib.util
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+
+import pytest
+import upgrade_files
+
+from workshop.test_adminserver_deploy import ROOT, _tools_missing, files_tree_of
+from workshop.test_adminserver_deploy import index as index  # the fixtures
+from workshop.test_adminserver_files_switch import (
+    OLD_UNIT,
+    _kill_switch_at,
+    names,
+    records,
+    status,
+    unit,
+)
+from workshop.test_adminserver_files_update import NOW, SETTINGS, refused, release, staged, upd
+from workshop.test_adminserver_files_update import host as host
+from zab.admin import fileshost
+
+pytestmark = [
+    pytest.mark.skipif(bool(_tools_missing()), reason=_tools_missing() or "ok"),
+    pytest.mark.deploy_rig,  # root's code on the files host, under its Python 3.12 (#988)
+]
+SCRIPT = ROOT / "workshop/adminserver/files-host/first.py"
+sys.modules.setdefault("update", upd)  # first.py's `import update`: the helper, loaded once
+_SPEC = importlib.util.spec_from_file_location("files_host_first", SCRIPT)
+first = importlib.util.module_from_spec(_SPEC)
+sys.modules["files_host_first"] = first
+_SPEC.loader.exec_module(first)
+
+OLD_REVISION = "5" * 40
+#: What the dry-run push said in the live trial, of a key GitHub doesn't know (git's exit 128).
+REFUSED_KEY = ("git@github.com: Permission denied (publickey).\n"
+               "fatal: Could not read from remote repository.")  # fmt: skip
+
+
+def refuse_the_key(monkeypatch, said: str = REFUSED_KEY) -> None:
+    """The push check's dry run fails, GitHub's or ssh's words being `said`: no local
+    repository can say them, so the probe's git is stood in for, for that one command."""
+    real = staged.probe_git
+
+    def probe_git(system, probe, *args):
+        if args[:2] == ("push", "--dry-run"):
+            raise first.Refused(f"the share probe's git push failed (exit 128): {said}")
+        return real(system, probe, *args)
+
+    monkeypatch.setattr(first.staged, "probe_git", probe_git)
+
+
+LAYOUT = ["REVISION", "src", "venv", "workshop"]
+BEFORE = "[Service]\nthe release before's\n"  # .old's saved unit, of the hand update before
+
+
+def keypair(path, passphrase: str = "") -> None:
+    """An ed25519 key at `path`, made here: one the selftest's user can load, or can't."""
+    argv = ["ssh-keygen", "-q", "-t", "ed25519", "-N", passphrase, "-C", "t", "-f", str(path)]
+    subprocess.run(argv, check=True)  # noqa: S603
+
+
+@pytest.fixture(scope="module")
+def selftest_key(tmp_path_factory) -> bytes:
+    """The selftest's key, as the bootstrap's block makes one, once for the module."""
+    key = tmp_path_factory.mktemp("selftest") / "id_ed25519"
+    keypair(key)
+    return key.read_bytes()
+
+
+@pytest.fixture
+def old(host, selftest_key):
+    """`host` in v0.2.19's layout (module doc): v0.3.0 runs there, with no helper, and with no
+    state directory of the helper's, which the update unit makes at its first start (#1144's
+    Codex review: `FilesHost` makes one). What is left of `FilesHost`'s that such a host lacks
+    is what the bootstrap's block makes before it runs first.py: the selftest's key, and
+    `allowed_signers`."""
+    shutil.rmtree(host.root / "var")
+    key = host.root / "etc/zab-files/selftest/id_ed25519"  # a key, where `FilesHost` has a stand-in
+    key.write_bytes(selftest_key)
+    key.chmod(0o600)
+    (host.running / "REVISION").write_text(OLD_REVISION + "\n")
+    (host.running / "venv/bin").mkdir(parents=True)
+    (host.running / "workshop/files").mkdir(parents=True)
+    (host.running / "workshop/files/server.py").write_text("# v0.3.0's\n")
+    (host.root / "opt/zab-files.old").mkdir()
+    (host.root / "opt/zab-files.old/zab-files.service.installed").write_text(BEFORE)
+    return host
+
+
+def tag_id(host, name: str) -> str:
+    return host.rig.git("rev-parse", f"refs/tags/{name}")
+
+
+def install(host, name: str = "v0.3.1", *, tag: str = "", settings=SETTINGS, paths=None) -> dict:
+    """The first install of `name`, as the block asks for it: with the tag object it verified."""
+    return first.first(
+        paths or host.paths, host.system, settings, name, tag or tag_id(host, name), NOW
+    )
+
+
+def serves_the_old_release(host) -> None:
+    """What ran before, as it was, with its unit (and that unit's copy, once a switch saved
+    it there)."""
+    assert [n for n in names(host.running) if n != "zab-files.service.installed"] == LAYOUT
+    assert (host.running / "REVISION").read_text() == OLD_REVISION + "\n"
+    assert (host.running / "src/zab/__init__.py").read_text() == '__version__ = "0.3.0"\n'
+    assert unit(host) == OLD_UNIT and host.system.active["zab-files"]
+
+
+def nothing_changed(host) -> None:
+    """A refusal before the staging: no `.new`, the release before's `.old` still there, no
+    unit of the staged server, nothing restarted."""
+    serves_the_old_release(host)
+    assert not host.staged.exists() and host.system.units == []
+    assert (host.root / "opt/zab-files.old/zab-files.service.installed").read_text() == BEFORE
+
+
+def test_a_host_without_the_helper_is_taken_to_the_release(old, tmp_path, monkeypatch, capsys):
+    """Staged, checked and switched by the release's own helper, as an in-band update: every
+    staged check, the switch, the checks after it, the first checks. What it records is what
+    the admin server reads after: the release, its commit and its files_tree, so that `!version`
+    says `up to date` and `!upgrade-files` of that release has nothing to change."""
+    found = install(old)
+    assert (found["ok"], found["phase"], found["message"]) == (True, "done", "switched and checked")
+    commit, tree = old.rig.git("rev-parse", "v0.3.1^{commit}"), files_tree_of(old.rig, "v0.3.1")
+    assert (found["release"], found["from"], found["commit"]) == ("v0.3.1", "v0.3.0", commit)
+    helper = old.running / "workshop/adminserver/files-host"
+    assert (helper / "update.py").is_file() and (helper / "first.py").is_file()
+    assert (old.running / "REVISION").read_text() == commit + "\n"
+    assert (old.running / "FILES_TREE").read_text() == tree + "\n"
+    before = old.root / "opt/zab-files.old"  # what ran, kept for a rollback, with its unit
+    assert names(before) == [*LAYOUT, "zab-files.service.installed"]
+    assert (before / "zab-files.service.installed").read_text() == OLD_UNIT
+    assert unit(old) == (ROOT / staged.UNIT_FILE).read_text()
+    ran = [call[0] for call in old.system.calls]
+    for check in ("the venv", "pip's install of requirements.txt", "the import check",
+                  "the gone check's copy"):  # fmt: skip
+        assert ran.count(check) == 1, check
+    assert ran.count("the selftest") == 2  # the staged server's, then the switched one's
+    assert ran.count("the share probe's git push") == 3  # the push check; the share, deleted
+    assert len(found["first_checks"]) == 2
+    said = status(old)
+    runs = {"release": "v0.3.1", "commit": commit, "files_tree": tree}
+    assert said == {"version": 1, "plan": "", "phase": "done", "updated": said["updated"],
+                    "running": runs}  # fmt: skip
+    (line,) = records(old)
+    assert (line["plan"], line["phase"], line["release"], line["from"], line["files_tree"]) == (
+        "", "done", "v0.3.1", "v0.3.0", tree)  # fmt: skip
+    phases = [line.removeprefix(first.SAID + " ") for line in capsys.readouterr().err.splitlines()]
+    assert phases == ["staging", "testing the staged release", "switching", upd.switch.CHECKED]
+    # what the admin server reads of it (#1139): !version, and !upgrade-files' plan
+    body = (old.root / "var/lib/zab-files-update/status/status.json").read_bytes()
+    assert fileshost.line(fileshost.parse(body), tree) == (
+        f"files host: zab v0.3.1+{commit[:12]} · up to date")  # fmt: skip
+    opt = tmp_path / "admin"
+    (opt / "releases/v0.3.1").mkdir(parents=True)
+    (opt / "current").symlink_to(opt / "releases/v0.3.1")
+    record = {"event": "upgrade", "version": "v0.3.1", "commit": commit, "files_tree": tree}
+    (opt / "deploys.jsonl").write_text(json.dumps(record) + "\n")
+    monkeypatch.setattr(upgrade_files, "_get", lambda url: (200, body))
+    args = argparse.Namespace(release="v0.3.1", opt=str(opt), files_url="https://files.example.org")
+    assert upgrade_files.plan(args) == upgrade_files.NOTHING
+
+
+def renamed(host) -> None:
+    host.rig.git("update-ref", "refs/tags/v0.3.2", tag_id(host, "v0.3.1"))
+
+
+@pytest.mark.parametrize(
+    ("make", "name", "text"),
+    [
+        (lambda h: release(h.rig, "v0.3.2", signer="light"), "v0.3.2", "a lightweight tag"),
+        (lambda h: release(h.rig, "v0.3.2", signer=None), "v0.3.2", "not signed with an SSH key"),
+        (lambda h: release(h.rig, "v0.3.2", signer="mallory"), "v0.3.2", "not signed by a key in"),
+        (renamed, "v0.3.2", "refs/tags/v0.3.2 holds a tag object named otherwise"),
+        (lambda h: release(h.rig, "v0.3.2rc1"), "v0.3.2rc1",
+         'a release candidate, and update.toml has release = "final"'),
+        (lambda h: release(h.rig, "v0.3.2", edit=lambda repo: h.rig.write_pyproject("9.9.9")),
+         "v0.3.2", "pyproject.toml has another version"),
+        (lambda h: None, "v0.3.9", "the fetch of v0.3.9 from"),
+    ],
+)  # fmt: skip
+def test_a_tag_that_doesnt_verify_is_refused_with_nothing_changed(old, make, name, text):
+    """Checks 6 and 7, the helper's own (`tagcheck.verify`), whatever the block verified
+    before it: a lightweight tag, an unsigned one, another signer's, a ref renamed, another
+    kind, a pyproject.toml of another version, a tag the repository lacks."""
+    make(old)
+    found = install(old, name, tag="1" * 40)
+    refused(found, text)
+    assert found["phase"] == "refused"
+    nothing_changed(old)
+    assert (status(old)["plan"], status(old)["phase"]) == ("", "refused")
+    assert text in records(old)[-1]["message"]
+
+
+def test_a_tag_other_than_the_one_the_block_verified_is_refused(old):
+    """Check 8: the helper that installs is of the tag it installs. v0.3.1 verifies, signed and
+    named; the block verified another object."""
+    refused(install(old, tag="1" * 40), f"v0.3.1 is tag {tag_id(old, 'v0.3.1')}, not {'1' * 40}")
+    nothing_changed(old)
+
+
+def test_a_release_before_the_floor_is_refused(old):
+    """A rollback to a release whose server doesn't name its organization would end broken."""
+    (old.running / "src/zab/__init__.py").write_text('__version__ = "0.2.17"\n')
+    with pytest.raises(first.Refused, match=r"v0\.2\.17 runs, a release before v0\.2\.18"):
+        install(old)
+    assert not old.staged.exists() and old.system.units == [] and records(old) == []
+
+
+def test_a_host_at_the_floor_itself_is_taken(old):
+    """The fresh review of #1144, N5: the floor is the first release a first install takes, and
+    a host that runs exactly it is installed (`<`, which `<=` would have refused)."""
+    (old.running / "src/zab/__init__.py").write_text(f'__version__ = "{first.FLOOR[1:]}"\n')
+    found = install(old)
+    assert (found["ok"], found["phase"], found["from"]) == (True, "done", first.FLOOR), found
+
+
+#: What a dry-run push that fails says, and whether it is a refusal of the key (`NoPush`, the
+#: block's exit 3, "add the key"). The first as the live trial saw it. A deploy key without
+#: write access was not tried, and GitHub documents no words for it: the ones commonly
+#: reported are an ordinary refusal here, as any failure that says nothing of a key to add.
+PUSHES = [
+    (REFUSED_KEY, True),
+    ("ERROR: The key you are authenticating with has been marked as read only.", False),
+    ("ssh: Could not resolve hostname github.com: Temporary failure in name resolution", False),
+    ("ssh: connect to host github.com port 22: Connection timed out", False),
+    ("Host key verification failed.", False),
+]
+
+
+@pytest.mark.parametrize(("said", "the_key"), PUSHES)
+def test_only_a_refusal_of_the_key_asks_for_the_key(old, monkeypatch, capfd, said, the_key):
+    """#1144's Codex review, round 6: every failure of the dry-run push was `NoPush`, exit 3,
+    at which the block prints the key and says to add it; also a name that didn't resolve, a
+    timeout or a host key that wasn't GitHub's, where the key may be the right one already.
+    Exit 3 is for ssh's words of a refused key alone; anything else is a refusal as any
+    other, exit 1, with what failed. Nothing is tried either way."""
+    refuse_the_key(monkeypatch, said + "\nfatal: Could not read from remote repository.")
+    assert run_main(old, monkeypatch) == (first.NO_PUSH if the_key else 1)
+    line = capfd.readouterr().err
+    assert said in line  # git's own words, whole
+    yet = "the selftest's key can't push to Example/zab-scratch yet: "
+    tried = "the selftest's key couldn't be tried on Example/zab-scratch: "
+    assert line.startswith(f"{first.SAID} {yet if the_key else tried}")
+    nothing_changed(old)
+    assert not (old.root / "var/lib/zab-files-update/status").exists() and records(old) == []
+
+
+@pytest.mark.parametrize(
+    ("how", "said"),
+    [
+        ("unreadable", "Permission denied"),
+        ("a passphrase", "incorrect passphrase supplied to decrypt private key"),
+        ("too open", "bad permissions"),
+        ("no key", "error in libcrypto"),
+    ],
+)
+def test_a_key_its_own_user_cant_load_is_no_key_to_add(old, monkeypatch, capfd, how, said):
+    """#1144's Codex review, round 7: an ssh that can't load the selftest's key offers none,
+    and ends with the same `Permission denied (publickey)` as for a key GitHub doesn't know.
+    That was exit 3, "add the key", for a key GitHub may hold already. Before `NoPush`, the
+    key's own user loads it with no prompt (`ssh-keygen -y -P ''`): when it can't, exit 1,
+    with ssh-keygen's words, and nothing printed of the key."""
+    key = old.root / "etc/zab-files/selftest/id_ed25519"
+    if how == "unreadable":
+        key.chmod(0o000)
+    elif how == "a passphrase":
+        key.unlink()
+        keypair(key, "a passphrase")
+    elif how == "too open":
+        key.chmod(0o644)
+    else:
+        key.write_text("a stand-in: no key\n")
+    refuse_the_key(monkeypatch)  # ssh's last words, whatever it couldn't load
+    try:
+        assert run_main(old, monkeypatch) == 1
+    finally:
+        key.chmod(0o600)
+    line = capfd.readouterr().err
+    start = f"{first.SAID} zab-files-selftest can't load its own key, {key}, without a prompt: "
+    assert line.startswith(start) and said in line, line
+    assert "can't push to" not in line  # and nothing of the key, either half
+    assert "ssh-ed25519 " not in line and "BEGIN OPENSSH PRIVATE KEY" not in line
+    nothing_changed(old)
+    (load,) = [call for call in old.system.calls if call[0] == "loading the selftest's key"]
+    assert load[1] == ["/usr/bin/ssh-keygen", "-y", "-P", "", "-f", str(key)]
+    assert load[2] == staged.SELFTEST_USER
+
+
+def test_a_push_that_fails_otherwise_stops_before_anything_is_tried(old, tmp_path):
+    """The push check, as zab-files-selftest, with the ssh command of the selftest's own
+    pushes: a scratch repository that isn't there is a refusal, with nothing fetched, staged
+    or said, and no `NoPush`, since it says nothing of the key; one the key can push to gets
+    no ref from the check."""
+    nowhere = dataclasses.replace(old.paths, push_url=str(tmp_path / "none.git"))
+    with pytest.raises(first.Refused, match="couldn't be tried on Example/zab-scratch: the") as e:
+        install(old, paths=nowhere)
+    assert not isinstance(e.value, first.NoPush)
+    nothing_changed(old)
+    assert not (old.root / "var/lib/zab-files-update/status").exists() and records(old) == []
+    (push,) = [call for call in old.system.calls if call[0] == "the share probe's git push"]
+    assert push[1][-4:-1] == ["--dry-run", "-q", nowhere.push_url]
+    assert push[2] == staged.SELFTEST_USER and "IdentitiesOnly=yes" in push[3]["GIT_SSH_COMMAND"]
+    first.push_check(old.paths, old.system, SETTINGS.scratch)
+    assert old.system.git("for-each-ref") == ""  # it sent nothing
+
+
+@pytest.mark.parametrize(
+    ("part", "phase"),
+    [
+        ("start", "refused"), ("selftest", "refused"), ("gone", "refused"),
+        ("recheck", "refused"),
+        ("restart", "rolled back: the unit"), ("css-new", "rolled back: files.css"),
+        ("rendering", "rolled back: the journal"),
+        ("selftest-new", "rolled back: the selftest failed (exit 1)"),
+    ],
+)  # fmt: skip
+def test_a_failure_leaves_the_old_release_serving_and_a_second_run_installs(old, part, phase):
+    """A staged check that fails refuses, with the service untouched; a check after the switch
+    that fails rolls back to the release before, which has no helper, with its unit. Either
+    way the next run, once the cause is gone, installs the release."""
+    old.system.fail.add(part)
+    found = install(old)
+    assert (found["ok"], found["phase"]) == (False, phase), found
+    serves_the_old_release(old)
+    assert status(old)["phase"] == phase and status(old)["running"]["release"] == "v0.3.0"
+    assert (old.root / "opt/zab-files.failed").exists() is phase.startswith("rolled back")
+    old.system.fail.clear()
+    again = install(old)
+    assert (again["ok"], again["phase"]) == (True, "done"), again
+    assert status(old)["running"]["release"] == "v0.3.1"
+    assert names(old.root / "opt/zab-files.old") == [*LAYOUT, "zab-files.service.installed"]
+    assert not (old.root / "opt/zab-files.failed").exists()
+
+
+def test_a_rollback_that_fails_is_broken(old):
+    old.system.fail |= {"selftest-new", "rollback"}
+    found = install(old)
+    assert (found["ok"], found["phase"]) == (False, "broken"), found
+    with pytest.raises(first.Refused, match="the release put back didn't restart"):
+        install(old)  # the next run's recovery, still broken: nothing more is tried
+
+
+@pytest.mark.parametrize(
+    ("cut", "said"),
+    [
+        ("marker", "a switch cut before its renames changed nothing"),
+        ("first rename", "a switch cut between its renames was undone"),
+        ("second rename", "a switch cut before its checks passed was rolled back"),
+        ("restart", "a switch cut before its checks passed was rolled back"),
+        ("checked", "a switch cut before its checks passed was rolled back"),
+    ],
+)
+def test_a_first_install_cut_at_its_switch_is_put_right_by_the_next(
+    old, monkeypatch, capsys, cut, said
+):
+    """The helper killed at each step of its switch: the release put back has no helper, so
+    the next first install recovers, from its own copy, under the lock, before anything else;
+    then it installs."""
+    _kill_switch_at(cut, old, monkeypatch)
+    with pytest.raises(SystemExit):
+        install(old)
+    monkeypatch.undo()
+    real = first.push_check
+
+    def recovered_first(*args):  # what the recovery left, before anything else is tried
+        serves_the_old_release(old)
+        assert status(old)["phase"] == "rolled back: cut"
+        real(*args)
+
+    monkeypatch.setattr(first, "push_check", recovered_first)
+    capsys.readouterr()
+    again = install(old)
+    assert f"zab-files-update: no plan: {said}" in capsys.readouterr().err
+    assert (again["ok"], again["phase"]) == (True, "done"), again
+    assert [line["phase"] for line in records(old)] == ["rolled back: cut", "done"]
+    assert status(old)["running"]["release"] == "v0.3.1"
+    state = old.root / "var/lib/zab-files-update"
+    assert not (state / "switch-pending").exists() and not (state / "rollback-pending").exists()
+
+
+def test_a_first_install_cut_in_its_first_checks_wait_runs_already(old, monkeypatch):
+    """Switched and checked, then killed in the 5½ minutes' wait: the next run says so, and
+    changes nothing."""
+
+    def sleep(seconds):
+        raise SystemExit("killed in the wait")
+
+    monkeypatch.setattr(old.system, "sleep", sleep)
+    with pytest.raises(SystemExit):
+        install(old)
+    monkeypatch.undo()
+    restarts = old.system.restarts
+    assert install(old) == {"ok": True, "message": "v0.3.1 runs already"}
+    assert status(old)["phase"] == "done" and old.system.restarts == restarts
+
+
+@pytest.mark.parametrize("how", ["no helper", "another commit", "no FILES_TREE", "its helper gone"])
+def test_the_releases_version_run_otherwise_than_as_installed_is_refused(old, how):
+    """#1144's Codex review: `runs already` is said of the release as its helper installs it
+    alone: the helper there, `REVISION` and `FILES_TREE` the verified tag's. Its version
+    staged by hand, without the helper or from another commit, is refused, with nothing
+    changed: never taken for installed."""
+    if how == "no helper":  # the release's files alone, staged over a host of the old layout
+        (old.running / "src/zab/__init__.py").write_text('__version__ = "0.3.1"\n')
+    else:
+        assert install(old)["phase"] == "done"
+        if how == "another commit":
+            (old.running / "REVISION").write_text("6" * 40 + "\n")
+        elif how == "no FILES_TREE":
+            (old.running / "FILES_TREE").unlink()
+        else:
+            (old.running / first.HELPER).unlink()
+    units, restarts = list(old.system.units), old.system.restarts
+    with pytest.raises(first.Refused, match=r"v0\.3\.1 runs here, but not as its helper installs"):
+        install(old)
+    assert (old.system.units, old.system.restarts) == (units, restarts) and not old.staged.exists()
+
+
+@pytest.mark.parametrize("how", ["another commit", "no FILES_TREE"])
+def test_a_release_this_helper_didnt_install_is_refused_as_any_other(old, monkeypatch, capfd, how):
+    """#1145's Codex review, round 7: no exit says "installed by hand". The release's version
+    with its helper's files there and a REVISION of another commit, or with the tag's and no
+    FILES_TREE, as an update by hand leaves one: exit 1, the refusal's one line, nothing
+    changed, and nothing for the block to read as "go on without the tag's checks"."""
+    assert install(old)["phase"] == "done"
+    if how == "another commit":
+        (old.running / "REVISION").write_text("6" * 40 + "\n")
+    else:
+        (old.running / "FILES_TREE").unlink()
+    assert (old.running / first.HELPER).is_file()
+    units, restarts = list(old.system.units), old.system.restarts
+    capfd.readouterr()
+    assert run_main(old, monkeypatch) == 1
+    said = capfd.readouterr().err
+    assert said.startswith(f"{first.SAID} v0.3.1 runs here, but not as its helper installs it")
+    assert said.count("\n") == 1 and "Nothing was changed. After an update by hand: " in said
+    assert (old.system.units, old.system.restarts) == (units, restarts) and not old.staged.exists()
+    assert not hasattr(first, "ByHand") and not hasattr(first, "BY_HAND")
+    assert {0, 1, first.NO_PUSH} == {0, 1, 3}  # every exit the block reads
+
+
+@pytest.mark.parametrize("aside", [False, True])
+def test_a_paste_before_the_state_is_moved_aside_rolls_an_update_by_hand_back(
+    old, monkeypatch, capfd, aside
+):
+    """#1145's Codex review, round 9, P2. A first install cut after its switch leaves
+    `switch-pending`. An update by hand after it leaves `/opt/zab-files` and `.old`, no
+    `.new`: the layout the recovery reads as a switch cut before its checks. A paste runs the
+    recovery before it looks at what is installed, and rolls the update by hand back. So the
+    README has the maintainer move the helper's state aside before any paste: then no marker
+    is there, the recovery has nothing to act on, and the release he checked stays, refused
+    as "not as its helper installs it" with nothing changed."""
+    _kill_switch_at("restart", old, monkeypatch)
+    with pytest.raises(SystemExit):
+        install(old)
+    monkeypatch.undo()
+    state = old.root / "var/lib/zab-files-update"
+    assert (state / "switch-pending").exists()
+    assert names(old.root / "opt") == ["zab-files", "zab-files.old"]
+    (old.running / "FILES_TREE").unlink()  # as an update by hand leaves that release
+    by_hand = (old.running / "REVISION").read_text()
+    if aside:
+        state.rename(state.with_name("zab-files-update.aside-20261129T000000Z"))
+    capfd.readouterr()
+    code = run_main(old, monkeypatch, {"nopush"})  # so that nothing is installed after it
+    said = capfd.readouterr().err
+    if aside:
+        assert code == 1 and "runs here, but not as its helper installs it" in said
+        assert "rolled back" not in said and (old.running / "REVISION").read_text() == by_hand
+        assert names(old.root / "opt") == ["zab-files", "zab-files.old"]
+        assert not (state / "switch-pending").exists()
+    else:  # the hazard the README's order is for: the release he checked, put aside as failed
+        assert code == first.NO_PUSH
+        assert "no plan: a switch cut before its checks passed was rolled back" in said
+        assert (old.root / "opt/zab-files.failed/REVISION").read_text() == by_hand
+        assert (old.running / "REVISION").read_text() == OLD_REVISION + "\n"
+    readme = " ".join((ROOT / "workshop/files/README.md").read_text().split())
+    assert "**In this order, with no paste of the block in between:**" in readme
+    assert "would roll the update by hand back" in readme
+
+
+def test_the_release_as_installed_is_held_to_the_blocks_tag_too(old):
+    """`runs already` after the same checks as an install: the tag fetched and verified, and
+    the object the block verified (check 8)."""
+    assert install(old)["phase"] == "done"
+    assert install(old) == {"ok": True, "message": "v0.3.1 runs already"}
+    with pytest.raises(first.Refused, match=f"v0.3.1 is tag .*, not {'1' * 40}"):
+        install(old, tag="1" * 40)
+
+
+def test_a_healthy_service_whose_start_the_journal_dropped_runs_already(old):
+    """#1144's Codex review, round 5: a switch reads the journal's line of the service's start
+    just after it restarted it. A paste long after finds a service that is active and answers
+    `files.css`, and whose start journald has dropped: it is asked as it is now, and never
+    told to restart a healthy files host."""
+    assert install(old)["phase"] == "done"
+    old.system.invoked["zab-files"] = len(old.system.lines)  # its start, gone from the journal
+    assert old.system.journal("zab-files") == [] and old.system.active["zab-files"]
+    restarts = old.system.restarts
+    assert install(old) == {"ok": True, "message": "v0.3.1 runs already"}
+    assert old.system.restarts == restarts
+
+
+def test_the_release_in_place_whose_service_is_down_doesnt_run_already(old, tmp_path):
+    """#1144's Codex review, round 4: the records on disk are no proof that the release works.
+    After a boot at which zab-files failed to start, `REVISION`, `FILES_TREE` and the helper
+    are as an install left them: `runs already` would send the bootstrap on with the host
+    down. The service is asked, by the first two of a switch's own checks (its unit, and
+    `files.css`: `switch.answering`), and so is the key, by the push check, each time."""
+    assert install(old)["phase"] == "done"
+    old.system.active["zab-files"] = False  # a boot since, at which it didn't start
+    restarts = old.system.restarts
+    said = r"v0\.3\.1 is installed here, but zab-files doesn't pass its checks \(the unit: not"
+    with pytest.raises(first.Refused, match=said) as caught:
+        install(old)
+    assert "sudo systemctl restart zab-files" in str(caught.value)  # what to do, then paste
+    assert old.system.restarts == restarts and not old.staged.exists()  # nothing changed
+    old.system.active["zab-files"] = True
+    with pytest.MonkeyPatch.context() as patch:  # its key, off the scratch repository since
+        refuse_the_key(patch)
+        with pytest.raises(first.NoPush):
+            install(old)
+    assert install(old) == {"ok": True, "message": "v0.3.1 runs already"}
+
+
+def test_no_ref_the_repository_holds_fails_the_push_check(old):
+    """#1144's Codex review: the dry run's ref is named by the probe commit, new each time. A
+    ref of a fixed name, there at another commit, would have git refuse the push as no
+    fast-forward, whatever the key: `NoPush`, at every paste."""
+    bare = old.paths.push_url
+    empty = old.rig.run("git", "-C", bare, "hash-object", "-t", "tree", "-w", "/dev/null")
+    there = old.rig.run("git", "-C", bare, "commit-tree", empty.stdout.strip(), "-m", "another")
+    for name in ("probe-0", "probe-1"):
+        ref = f"refs/zab/shares/{name}"
+        old.rig.run("git", "-C", bare, "update-ref", ref, there.stdout.strip(), check=True)
+    first.push_check(old.paths, old.system, SETTINGS.scratch)
+    (push,) = [call for call in old.system.calls if call[0] == "the share probe's git push"]
+    sha, _, ref = push[1][-1].partition(":")
+    assert ref == f"refs/zab/shares/probe-{sha}" and len(sha) == 40
+
+
+def test_one_run_at_a_time(old):
+    """Under the helper's own lock: a run of the timer's, or another paste, is never joined."""
+    (old.root / "var/lib/zab-files-update").mkdir(parents=True)
+    with open(old.root / "var/lib/zab-files-update/lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        with pytest.raises(first.Refused, match="another run of the helper holds its lock"):
+            install(old)
+    nothing_changed(old)
+
+
+def run_main(old, monkeypatch, fail=frozenset(), *, name="v0.3.1", gone=False) -> int:
+    """`first.main` as the block runs it, on `old`. `nopush` in `fail`: a key GitHub refuses
+    at the push check. `gone`: a terminal that went away, every write to it an error."""
+    paths = old.paths
+    if "nopush" in fail:
+        refuse_the_key(monkeypatch)
+    old.system.fail |= set(fail) - {"nopush"}
+    (old.root / "etc/zab-files/update.toml").write_text(
+        'host = "files.example.org"\nrelease = "final"\nrepo = "https://github.com/Example/zab.git"'
+        '\nrequest = "https://admin.example.org/_zab/files-host/request.json"\n'
+        'scratch = "zab-scratch"\n'
+    )
+    monkeypatch.setattr(first, "Paths", lambda: paths)
+    monkeypatch.setattr(first, "System", lambda paths: old.system)
+    real = os.write
+
+    def write(fd, data):
+        if gone and fd == getattr(sys.stderr, "fd", None):  # the stream's own copy of 2
+            raise OSError(5, "Input/output error")
+        return real(fd, data)
+
+    monkeypatch.setattr(first.os, "write", write)
+    umask = os.umask(0o022)
+    try:
+        code = first.main([name, tag_id(old, name)])
+        assert os.umask(umask) == 0o077  # the update unit's, for what it writes
+    finally:
+        os.umask(umask)
+    return code
+
+
+#: What breaks, `main`'s exit, its last line's start, and the phase the status then says.
+EXITS = [
+    (set(), 0, "switched and checked", "done"),
+    ({"selftest"}, 1, "the selftest failed (exit 1)", "refused"),
+    ({"selftest-new"}, 1, "rolled back: the selftest", "rolled back: the selftest failed (exit 1)"),
+    ({"nopush"}, first.NO_PUSH, "the selftest's key can't push to Example/zab-scratch yet", ""),
+]
+
+
+@pytest.mark.parametrize(("fail", "code", "said", "phase"), EXITS)
+@pytest.mark.parametrize("gone", [False, True])
+def test_the_exit_says_what_the_block_does_next(
+    old, monkeypatch, capfd, fail, code, said, phase, gone
+):
+    """0: the release runs; NO_PUSH: the block prints the key and stops; 1: it stops. With the
+    terminal gone (#1144's Codex review), every line being best effort (a phase's, the last
+    one, the first checks', the helper's own), the exit is the same, and so are what is
+    installed and what the status says."""
+
+    def handler(signum, frame):  # a handler of this test's own: pytest's may be any, as
+        pass  # under nohup, which starts it with the hangup ignored (Codex, round 3)
+
+    inherited = signal.signal(signal.SIGHUP, handler)
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, set())  # whatever this run started with
+    try:
+        assert run_main(old, monkeypatch, fail, gone=gone) == code
+        assert signal.getsignal(signal.SIGHUP) is handler  # put back as it was
+        assert signal.pthread_sigmask(signal.SIG_BLOCK, set()) == before  # and the mask
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
+        signal.signal(signal.SIGHUP, inherited if inherited is not None else signal.SIG_DFL)
+    lines = capfd.readouterr().err.splitlines()
+    if gone:
+        assert lines == []
+    else:  # first.py's own lines: git's words of a refused key run over a second one
+        ours = [line for line in lines if line.startswith(first.SAID)]
+        assert ours[-1 if code else -3].startswith(f"{first.SAID} {said}")
+    assert not isinstance(sys.stderr, first._Stderr)  # the one before, put back too
+    state = old.root / "var/lib/zab-files-update"  # made by first.py, under the unit's umask
+    assert state.stat().st_mode & 0o7777 == 0o711
+    if phase:
+        assert status(old)["phase"] == phase
+        assert status(old)["running"]["release"] == ("v0.3.0" if code else "v0.3.1")
+    else:
+        assert not (old.root / "var/lib/zab-files-update/status").exists()
+
+
+CHILD = """import importlib.util, os, signal, sys
+spec = importlib.util.spec_from_file_location("first", sys.argv[1])
+first = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(first)
+case = sys.argv[2]
+def stub(*args):
+    if case == "nopush":
+        raise first.NoPush("the selftest's key can't push yet")
+    if case == "refused":
+        raise first.Refused("refused before anything was tried")
+    if case == "hangup":  # one that comes during the run, and is still pending at its end
+        os.kill(os.getpid(), signal.SIGHUP)
+    if case == "closed":  # the next file the run opens, as its lock: it takes the number 2
+        held = os.open(sys.argv[3], os.O_WRONLY | os.O_CREAT, 0o600)
+        assert held == 2, held
+        print("a phase", file=sys.stderr, flush=True)
+        os.close(held)
+    ok = case in ("done", "hangup", "closed")
+    return {"ok": ok, "message": case, "first_checks": ["gone check", "share check"]}
+first.first, first.update.settings = stub, lambda paths: None
+signal.signal(signal.SIGHUP, signal.SIG_DFL)  # as a login starts it, whatever pytest inherited
+signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGHUP})
+if case == "closed":  # no stderr at all, from here: whatever this interpreter opened at its start
+    os.close(2)
+sys.exit(first.main(["v0.3.1", "1" * 40]))
+"""
+
+
+@pytest.mark.parametrize(
+    ("case", "code"), [("done", 0), ("rolled back", 1), ("refused", 1), ("nopush", first.NO_PUSH)]
+)
+def test_the_process_exits_as_main_says_whatever_became_of_stderr(case, code):
+    """#1144's Codex review, as the block reads it: the process's own exit status, with stderr
+    a pipe that nobody reads any more. A stream that kept a line it couldn't write would fail
+    Python's flush at exit, which ends 120. With one that works, the same status."""
+    argv = [sys.executable, "-I", "-B", "-c", CHILD, str(SCRIPT), case]
+    read, write = os.pipe()
+    os.close(read)
+    try:
+        gone = subprocess.run(argv, stderr=write, check=False, timeout=60)  # noqa: S603
+    finally:
+        os.close(write)
+    there = subprocess.run(argv, stderr=subprocess.PIPE, text=True, check=False, timeout=60)  # noqa: S603
+    assert (gone.returncode, there.returncode) == (code, code)
+    assert there.stderr.splitlines()[0].startswith(f"{first.SAID} ")
+
+
+def test_a_hangup_pending_at_the_end_ends_nothing(tmp_path):
+    """The fresh review of #1144, B1: the hangup is blocked for the whole run, so one that came
+    is still pending when `main` puts things back. The mask goes back first, while the hangup
+    is still ignored, and the pending one is dropped; the handler first, and it would end the
+    process there, after the work, with 129 for the block to read as a failure."""
+    argv = [sys.executable, "-I", "-B", "-c", CHILD, str(SCRIPT), "hangup"]
+    done = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=60)  # noqa: S603
+    assert done.returncode == 0, (done.returncode, done.stderr)
+    assert done.stderr.splitlines()[0] == f"{first.SAID} hangup"
+
+
+@pytest.mark.parametrize("python", sorted({sys.executable, "/usr/bin/python3"}))
+def test_started_with_no_stderr_it_writes_into_no_file_of_its_own(tmp_path, python):
+    """The fresh review of #1144, N6: with no descriptor 2 (`2>&-`), the next file the run
+    opens takes that number: the helper's lock. `_Stderr` wrote to 2 by its number, so the
+    phases went into that file. It writes to its own copy of the terminal's descriptor, and to
+    nothing when there was none.
+
+    The re-review's N1: closed by the child itself, just before `main`, and the file's number
+    asserted. Closed at the interpreter's start, another file of the interpreter's own may
+    take the number first (uv's 3.14 keeps /dev/urandom open), and the case never happens.
+    Under the system's Python too, which is the one the block runs."""
+    held = tmp_path / "lock"
+    argv = [python, "-I", "-B", "-c", CHILD, str(SCRIPT), "closed", str(held)]
+    done = subprocess.run(argv, check=False, stdin=subprocess.DEVNULL,  # noqa: S603
+                          capture_output=True, timeout=60)  # fmt: skip
+    assert done.returncode == 0, done
+    assert held.read_bytes() == b""
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_the_callers_own_mask_comes_back_blocked_or_not(old, monkeypatch, blocked):
+    """#1144's Codex review, round 6, and the re-review's N2: `main` puts the caller's mask
+    back, whatever it was. A hangup the caller had blocked is blocked after (a `main` that
+    unblocked it at its end passed every test); one it hadn't is not."""
+    monkeypatch.setattr(first, "first", lambda *args: {"ok": True, "message": "done"})
+    how = signal.SIG_BLOCK if blocked else signal.SIG_UNBLOCK
+    inherited = signal.pthread_sigmask(how, {signal.SIGHUP})
+    try:
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        assert (signal.SIGHUP in before) is blocked
+        assert run_main(old, monkeypatch) == 0
+        assert signal.pthread_sigmask(signal.SIG_BLOCK, set()) == before
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, inherited)
+
+
+def test_from_another_thread_it_raises_with_nothing_changed():
+    """The re-review's N4: a signal's handler is set in the main thread alone. Called from
+    another, `main` raised Python's ValueError after it had swapped `sys.stderr` and opened its
+    descriptor, and left both. The signal calls come first: nothing is swapped, nothing left
+    open."""
+    seen: list[object] = []
+
+    def call() -> None:
+        try:
+            first.main(["v0.3.1", "1" * 40])
+        except ValueError as exc:
+            seen.append(exc)
+
+    stream, open_before = sys.stderr, len(os.listdir("/proc/self/fd"))
+    thread = threading.Thread(target=call)
+    thread.start()
+    thread.join()
+    assert len(seen) == 1 and "main thread" in str(seen[0])
+    assert sys.stderr is stream and len(os.listdir("/proc/self/fd")) == open_before
+
+
+#: first.py in a session of its own, its terminal a pty: once its install is under way, the
+#: terminal goes away (the pty's other end is closed), as when an SSH session is lost. Prints
+#: how first.py ended. argv: first.py, a file the install writes at its end, the install.
+LOST_SESSION = """import os, pty, signal, sys
+pid, terminal = pty.fork()
+if pid == 0:
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)  # as a login starts it, whatever pytest inherited
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGHUP})
+    argv = [sys.executable, "-I", "-B", "-c", sys.argv[3], *sys.argv[1:3], sys.argv[4]]
+    os.execv(sys.executable, argv)
+said = b""
+while b"installing" not in said:
+    said += os.read(terminal, 1024)
+os.close(terminal)
+print(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+"""
+#: The install, a stand-in: it says it is under way, waits for its terminal to go (a write to
+#: it fails), runs the commands that the hangup reaches too, and ends.
+INSTALL = """import importlib.util, os, subprocess, sys, time
+spec = importlib.util.spec_from_file_location("first", sys.argv[1])
+first = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(first)
+def stub(*args):
+    print("installing", file=sys.stderr, flush=True)
+    for _ in range(1000):
+        try:
+            os.write(2, b".")
+        except OSError:
+            break
+        time.sleep(0.01)
+    command = 'kill -HUP $$; echo "a command of the install went on" >"$0"'
+    subprocess.run(["/bin/sh", "-c", command, sys.argv[2] + ".command"], check=True)
+    as_git = [sys.executable, "-I", "-B", "-c", sys.argv[3], sys.argv[2] + ".handler"]
+    subprocess.run(as_git, check=True)
+    with open(sys.argv[2], "w") as f:
+        f.write("the install went on to its end\\n")
+    return {"ok": True, "message": "switched and checked"}
+first.first, first.update.settings = stub, lambda paths: None
+sys.exit(first.main(["v0.3.1", "1" * 40]))
+"""
+
+
+#: A command of the install that sets a hangup handler of its own, as git does (it then drops
+#: its lock files, goes on, and fails): it sends itself the hangup, and says whether its
+#: handler ran. argv: the file it says so in.
+AS_GIT = """import os, signal, sys, time
+taken = []
+signal.signal(signal.SIGHUP, lambda signum, frame: taken.append(signum))
+os.kill(os.getpid(), signal.SIGHUP)
+time.sleep(0.2)
+with open(sys.argv[1], "w") as f:
+    f.write("its own handler took a hangup\\n" if taken else "no hangup reached it\\n")
+"""
+
+
+def test_a_lost_session_ends_no_install(tmp_path):
+    """#1144's Codex review, round 2: closing the terminal sends its processes a hangup, which
+    ended first.py where it stood: at its switch, with the recovery left for the next login.
+    The hangup reaches neither first.py nor a command it runs: the install goes on to its
+    end, and exits as it would have.
+
+    The fresh review of #1144, B1: ignoring the hangup wasn't enough for that. A command
+    keeps an inherited ignore only until it sets a handler of its own, and git sets one: at a
+    hangup it dropped its lock, went on and failed, and the install with it (refused before
+    the switch, rolled back after it). `/bin/sh` keeps the ignore, which is why this test
+    passed. The hangup is blocked too, which holds whatever handler a command sets (`AS_GIT`)."""
+    end = tmp_path / "end"
+    argv = [sys.executable, "-I", "-B", "-c", LOST_SESSION, str(SCRIPT), str(end), INSTALL, AS_GIT]
+    done = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=60)  # noqa: S603
+    assert (done.stdout.strip(), done.stderr) == ("0", ""), done.stdout + done.stderr
+    assert end.read_text() == "the install went on to its end\n"
+    assert (tmp_path / "end.command").read_text() == "a command of the install went on\n"
+    assert (tmp_path / "end.handler").read_text() == "no hangup reached it\n"
+
+
+def test_a_state_path_that_is_no_directory_is_one_line_and_exit_1(old, monkeypatch, capfd):
+    """The fresh review of #1144, N5: `_main`'s arm for an OSError outside an install (the
+    state directory, the lock). A file where the state directory goes: its name and why, on
+    one line, and exit 1, with nothing written."""
+    state = old.root / "var/lib/zab-files-update"
+    state.parent.mkdir(parents=True)
+    state.write_text("no directory\n")
+    assert run_main(old, monkeypatch) == 1
+    assert capfd.readouterr().err == f"{first.SAID} {state}: File exists\n"
+    assert state.read_text() == "no directory\n"
+    nothing_changed(old)
+
+
+def test_anything_unexpected_is_one_line_and_exit_1(old, monkeypatch, capfd):
+    """The fresh review of #1144, N4: what no arm names ended in a traceback, where the
+    helper's own run ends in one line (`update.outcome_of`). As when `zab-files-selftest`
+    doesn't exist, which the push check's probe meets as a KeyError."""
+
+    def no_such_user(*args):
+        raise KeyError("getpwnam(): name not found: 'zab-files-selftest'")
+
+    monkeypatch.setattr(first, "push_check", no_such_user)
+    assert run_main(old, monkeypatch) == 1
+    said = capfd.readouterr().err
+    assert said.startswith(f"{first.SAID} internal error: KeyError: it stopped there")
+    assert said.count("\n") == 1 and "Traceback" not in said
+    nothing_changed(old)
+
+
+def test_a_same_version_whose_tag_doesnt_verify_exits_1(old, monkeypatch, capfd):
+    """A tag refusal before anything is tried (`as_installed`'s) is said, and exits 1."""
+    release(old.rig, "v0.3.2", signer="light")
+    (old.running / "src/zab/__init__.py").write_text('__version__ = "0.3.2"\n')
+    assert run_main(old, monkeypatch, name="v0.3.2") == 1
+    assert (
+        capfd.readouterr().err
+        == f"{first.SAID} v0.3.2: a lightweight tag, which has no signature\n"
+    )
+
+
+@pytest.mark.parametrize("argv", [["v0.3.1"], ["0.3.1", "1" * 40], ["v0.3.1", "refs/tags/x"]])
+def test_the_arguments_are_a_release_and_a_tag_objects_id(argv):
+    with pytest.raises(SystemExit) as caught:
+        first.main(argv)
+    assert caught.value.code == 2
+
+
+def test_it_runs_on_the_system_python_with_the_tag_checks_alone():
+    """As the block runs it: the system python3 -I -B -S on a copy of the release's helper,
+    which imports the standard library, its siblings and `zab.admin.tagcheck` alone."""
+    from admin.test_admin_imports import HELPER_PROBE, TAGCHECK_IMPORTS
+
+    code = f"import runpy; runpy.run_path({str(SCRIPT)!r}, run_name='__main__')"
+    argv = ["/usr/bin/python3", "-I", "-B", "-S", "-c", HELPER_PROBE, code, "--help"]
+    done = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=60)  # noqa: S603
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.startswith("usage: zab-files-first-install")
+    report = json.loads(done.stdout.splitlines()[-1])
+    ours = {name: file for name, file in report["modules"].items() if name.split(".")[0] == "zab"}
+    assert set(ours) == TAGCHECK_IMPORTS
+    siblings = {"host", "staged", "switch", "update"}
+    assert all(report["modules"][name].startswith(str(SCRIPT.parent)) for name in siblings)
+    others = {name.split(".")[0] for name in report["modules"]} - {"zab", "__main__", *siblings}
+    assert others <= set(report["names"]), others - set(report["names"])
